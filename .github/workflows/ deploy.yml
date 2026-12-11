@@ -1,8 +1,9 @@
-
+name: Deploy GazeVoice AI to GitHub Pages
 
 on:
   push:
-    branches: [master]
+    branches:
+      - master
   workflow_dispatch:
 
 permissions:
@@ -11,7 +12,7 @@ permissions:
   id-token: write
 
 concurrency:
-  group: pages
+  group: github-pages
   cancel-in-progress: true
 
 jobs:
@@ -27,19 +28,21 @@ jobs:
         with:
           node-version: 22
 
-      - name: Install dependencies
+      - name: Install frontend dependencies
+        working-directory: ./frontend
         run: npm install
 
-      - name: Build application
+      - name: Build React application
+        working-directory: ./frontend
         run: npm run build
 
-      - name: Fix React routing
-        run: cp dist/index.html dist/404.html
+      - name: Create 404 page
+        run: cp frontend/dist/index.html frontend/dist/404.html
 
-      - name: Upload Pages artifact
+      - name: Upload GitHub Pages artifact
         uses: actions/upload-pages-artifact@v3
         with:
-          path: dist
+          path: ./frontend/dist
 
   deploy:
     needs: build
@@ -47,7 +50,9 @@ jobs:
 
     environment:
       name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
 
     steps:
-      - name: Deploy website
+      - name: Deploy to GitHub Pages
+        id: deployment
         uses: actions/deploy-pages@v4
