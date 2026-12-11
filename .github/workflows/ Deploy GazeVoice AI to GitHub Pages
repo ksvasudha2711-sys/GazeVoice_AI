@@ -1,4 +1,4 @@
-name: Deploy GazeVoice AI to GitHub Pages
+
 
 on:
   push:
