@@ -2,8 +2,7 @@ const express = require('express');
 const crypto = require('crypto');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
-const db = require('../db');
-const { generateInviteCode } = require('../db');
+const { getOne, getAll, query, withTransaction, generateInviteCode } = require('../db');
 const config = require('../config');
 const { authenticateToken } = require('../middleware/auth');
 const { createNotification } = require('../utils/authorization');
@@ -20,7 +19,7 @@ function issueToken(user) {
   );
 }
 
-function hydrateUserProfile(user) {
+async function hydrateUserProfile(user) {
   if (!user) return null;
   const base = {
     id: user.id,
@@ -34,21 +33,19 @@ function hydrateUserProfile(user) {
   };
 
   if (user.role === 'doctor') {
-    base.doctorProfile = db.prepare('SELECT * FROM doctors WHERE id = ?').get(user.id) || null;
+    base.doctorProfile = await getOne('SELECT * FROM doctors WHERE id = $1', [user.id]);
   } else if (user.role === 'family_member') {
-    base.familyProfile =
-      db.prepare('SELECT * FROM family_members WHERE id = ?').get(user.id) || null;
+    base.familyProfile = await getOne('SELECT * FROM family_members WHERE id = $1', [user.id]);
   } else if (user.role === 'caregiver') {
-    base.caregiverProfile =
-      db.prepare('SELECT * FROM caregivers WHERE id = ?').get(user.id) || null;
+    base.caregiverProfile = await getOne('SELECT * FROM caregivers WHERE id = $1', [user.id]);
   } else if (user.role === 'patient') {
-    base.patientProfile = db.prepare('SELECT * FROM patients WHERE id = ?').get(user.id) || null;
+    base.patientProfile = await getOne('SELECT * FROM patients WHERE id = $1', [user.id]);
   }
 
   return base;
 }
 
-router.post('/register', (req, res) => {
+router.post('/register', async (req, res) => {
   try {
     const {
       name,
@@ -100,122 +97,143 @@ router.post('/register', (req, res) => {
       ? String(username).trim().toLowerCase()
       : normalizedEmail.split('@')[0] + '_' + crypto.randomBytes(2).toString('hex');
 
-    const existingEmail = db.prepare('SELECT id FROM users WHERE email = ?').get(normalizedEmail);
+    const existingEmail = await getOne('SELECT id FROM users WHERE LOWER(email) = $1', [
+      normalizedEmail,
+    ]);
     if (existingEmail) {
       return res.status(409).json({ error: 'An account with this email already exists.' });
     }
 
-    const existingUsername = db
-      .prepare('SELECT id FROM users WHERE username = ?')
-      .get(normalizedUsername);
+    const existingUsername = await getOne('SELECT id FROM users WHERE LOWER(username) = $1', [
+      normalizedUsername,
+    ]);
     if (existingUsername) {
       return res.status(409).json({ error: 'This username is already taken.' });
     }
 
     const passwordHash = bcrypt.hashSync(password, 10);
-    const result = db
-      .prepare(
+
+    const { userId, pendingInvitePatientId } = await withTransaction(async (client) => {
+      const userIns = await client.query(
         `INSERT INTO users (name, username, email, password_hash, role, phone, specialty)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(
-        String(name).trim(),
-        normalizedUsername,
-        normalizedEmail,
-        passwordHash,
-        role,
-        String(phone).trim(),
-        String(specialty).trim()
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
+         RETURNING id`,
+        [
+          String(name).trim(),
+          normalizedUsername,
+          normalizedEmail,
+          passwordHash,
+          role,
+          String(phone).trim(),
+          String(specialty).trim(),
+        ]
       );
+      const newUserId = userIns.rows[0].id;
 
-    const userId = Number(result.lastInsertRowid);
+      if (role === 'patient') {
+        const inviteCode = generateInviteCode('GV');
+        await client.query(
+          `INSERT INTO patients (id, condition_summary, room_number, invitation_code)
+           VALUES ($1, $2, $3, $4)`,
+          [newUserId, conditionSummary, roomNumber, inviteCode]
+        );
+        await client.query('INSERT INTO patient_settings (patient_id) VALUES ($1)', [newUserId]);
 
-    if (role === 'patient') {
-      const inviteCode = generateInviteCode('GV');
-      db.prepare(
-        `INSERT INTO patients (id, condition_summary, room_number, invitation_code)
-         VALUES (?, ?, ?, ?)`
-      ).run(userId, conditionSummary, roomNumber, inviteCode);
+        if (assignedCaregiverId) {
+          const cgRes = await client.query('SELECT id FROM caregivers WHERE id = $1', [
+            Number(assignedCaregiverId),
+          ]);
+          if (cgRes.rows[0]) {
+            await client.query(
+              `INSERT INTO patient_caregiver_assignments
+               (patient_id, caregiver_id, status, requested_by, approved_at)
+               VALUES ($1, $2, 'approved', 'patient', $3)
+               ON CONFLICT (patient_id, caregiver_id) DO NOTHING`,
+              [newUserId, cgRes.rows[0].id, new Date().toISOString()]
+            );
+          }
+        }
+      } else if (role === 'caregiver') {
+        await client.query('INSERT INTO caregivers (id, specialty) VALUES ($1, $2)', [
+          newUserId,
+          String(specialty).trim() || 'Assistive Caregiver',
+        ]);
+      } else if (role === 'doctor') {
+        await client.query(
+          `INSERT INTO doctors (id, medical_registration_number, hospital_clinic_name, specialty)
+           VALUES ($1, $2, $3, $4)`,
+          [
+            newUserId,
+            String(medicalRegistrationNumber).trim(),
+            String(hospitalClinicName).trim(),
+            String(specialty).trim() || 'Physician',
+          ]
+        );
+      } else if (role === 'family_member') {
+        await client.query(
+          'INSERT INTO family_members (id, relationship_with_patient) VALUES ($1, $2)',
+          [newUserId, String(relationshipWithPatient).trim()]
+        );
+      }
 
-      db.prepare('INSERT INTO patient_settings (patient_id) VALUES (?)').run(userId);
-
-      // Patient-selected caregiver during signup is approved by the patient immediately
-      if (assignedCaregiverId) {
-        const cg = db.prepare('SELECT id FROM caregivers WHERE id = ?').get(Number(assignedCaregiverId));
-        if (cg) {
-          db.prepare(
-            `INSERT OR IGNORE INTO patient_caregiver_assignments
-             (patient_id, caregiver_id, status, requested_by, approved_at)
-             VALUES (?, ?, 'approved', 'patient', ?)`
-          ).run(userId, cg.id, new Date().toISOString());
+      let targetPatientId = null;
+      if (role !== 'patient' && String(patientInviteCode).trim()) {
+        const patRes = await client.query(
+          'SELECT id FROM patients WHERE UPPER(invitation_code) = UPPER($1)',
+          [String(patientInviteCode).trim()]
+        );
+        const patient = patRes.rows[0];
+        if (patient) {
+          targetPatientId = patient.id;
+          if (role === 'doctor') {
+            await client.query(
+              `INSERT INTO patient_doctor_assignments (patient_id, doctor_id, status, requested_by)
+               VALUES ($1, $2, 'pending', 'doctor')
+               ON CONFLICT (patient_id, doctor_id) DO NOTHING`,
+              [patient.id, newUserId]
+            );
+          } else if (role === 'caregiver') {
+            await client.query(
+              `INSERT INTO patient_caregiver_assignments (patient_id, caregiver_id, status, requested_by)
+               VALUES ($1, $2, 'pending', 'caregiver')
+               ON CONFLICT (patient_id, caregiver_id) DO NOTHING`,
+              [patient.id, newUserId]
+            );
+          } else if (role === 'family_member') {
+            await client.query(
+              `INSERT INTO patient_family_assignments (patient_id, family_member_id, relationship, status, requested_by)
+               VALUES ($1, $2, $3, 'pending', 'family_member')
+               ON CONFLICT (patient_id, family_member_id) DO NOTHING`,
+              [patient.id, newUserId, String(relationshipWithPatient).trim()]
+            );
+          }
         }
       }
-    } else if (role === 'caregiver') {
-      db.prepare('INSERT INTO caregivers (id, specialty) VALUES (?, ?)').run(
-        userId,
-        String(specialty).trim() || 'Assistive Caregiver'
-      );
-    } else if (role === 'doctor') {
-      db.prepare(
-        `INSERT INTO doctors (id, medical_registration_number, hospital_clinic_name, specialty)
-         VALUES (?, ?, ?, ?)`
-      ).run(
-        userId,
-        String(medicalRegistrationNumber).trim(),
-        String(hospitalClinicName).trim(),
-        String(specialty).trim() || 'Physician'
-      );
-    } else if (role === 'family_member') {
-      db.prepare(
-        'INSERT INTO family_members (id, relationship_with_patient) VALUES (?, ?)'
-      ).run(userId, String(relationshipWithPatient).trim());
-    }
 
-    // If an invitation code was provided during non-patient registration, create a PENDING request awaiting patient approval
-    if (role !== 'patient' && String(patientInviteCode).trim()) {
-      const patient = db
-        .prepare('SELECT id FROM patients WHERE UPPER(invitation_code) = UPPER(?)')
-        .get(String(patientInviteCode).trim());
+      return { userId: newUserId, pendingInvitePatientId: targetPatientId };
+    });
 
-      if (patient) {
-        if (role === 'doctor') {
-          db.prepare(
-            `INSERT OR IGNORE INTO patient_doctor_assignments (patient_id, doctor_id, status, requested_by)
-             VALUES (?, ?, 'pending', 'doctor')`
-          ).run(patient.id, userId);
-        } else if (role === 'caregiver') {
-          db.prepare(
-            `INSERT OR IGNORE INTO patient_caregiver_assignments (patient_id, caregiver_id, status, requested_by)
-             VALUES (?, ?, 'pending', 'caregiver')`
-          ).run(patient.id, userId);
-        } else if (role === 'family_member') {
-          db.prepare(
-            `INSERT OR IGNORE INTO patient_family_assignments (patient_id, family_member_id, relationship, status, requested_by)
-             VALUES (?, ?, ?, 'pending', 'family_member')`
-          ).run(patient.id, userId, String(relationshipWithPatient).trim());
-        }
-
-        const notif = createNotification({
-          recipientUserId: patient.id,
-          patientId: patient.id,
-          type: 'link_request',
-          referenceId: userId,
-          title: `New ${role.replace('_', ' ')} link request`,
-          body: `${String(name).trim()} requested access to your GazeVoice care profile. Approve or decline in your Profile.`,
-        });
-        const io = req.app.get('io');
-        if (io) {
-          io.to(`user:${patient.id}`).emit('notification:new', notif);
-        }
+    if (pendingInvitePatientId) {
+      const notif = await createNotification({
+        recipientUserId: pendingInvitePatientId,
+        patientId: pendingInvitePatientId,
+        type: 'link_request',
+        referenceId: userId,
+        title: `New ${role.replace('_', ' ')} link request`,
+        body: `${String(name).trim()} requested access to your GazeVoice care profile. Approve or decline in your Profile.`,
+      });
+      const io = req.app.get('io');
+      if (io) {
+        io.to(`user:${pendingInvitePatientId}`).emit('notification:new', notif);
       }
     }
 
-    const user = db.prepare('SELECT * FROM users WHERE id = ?').get(userId);
+    const user = await getOne('SELECT * FROM users WHERE id = $1', [userId]);
     const token = issueToken(user);
 
     return res.status(201).json({
       token,
-      user: hydrateUserProfile(user),
+      user: await hydrateUserProfile(user),
     });
   } catch (err) {
     console.error('Register error:', err);
@@ -223,7 +241,7 @@ router.post('/register', (req, res) => {
   }
 });
 
-router.post('/login', (req, res) => {
+router.post('/login', async (req, res) => {
   try {
     const { identifier, email, password, role } = req.body || {};
     const loginId = String(identifier || email || '').trim().toLowerCase();
@@ -232,12 +250,15 @@ router.post('/login', (req, res) => {
       return res.status(400).json({ error: 'Email or username and password are required.' });
     }
 
-    const user = db
-      .prepare('SELECT * FROM users WHERE LOWER(email) = ? OR LOWER(username) = ?')
-      .get(loginId, loginId);
+    const user = await getOne(
+      'SELECT * FROM users WHERE LOWER(email) = $1 OR LOWER(username) = $2',
+      [loginId, loginId]
+    );
 
     if (!user || !bcrypt.compareSync(password, user.password_hash)) {
-      return res.status(401).json({ error: 'Invalid credentials. Please check your email/username and password.' });
+      return res.status(401).json({
+        error: 'Invalid credentials. Please check your email/username and password.',
+      });
     }
 
     if (role && user.role !== role) {
@@ -249,7 +270,7 @@ router.post('/login', (req, res) => {
     const token = issueToken(user);
     return res.json({
       token,
-      user: hydrateUserProfile(user),
+      user: await hydrateUserProfile(user),
     });
   } catch (err) {
     console.error('Login error:', err);
@@ -257,89 +278,112 @@ router.post('/login', (req, res) => {
   }
 });
 
-router.post('/forgot-password', (req, res) => {
-  const { identifier } = req.body || {};
-  const loginId = String(identifier || '').trim().toLowerCase();
-  if (!loginId) {
-    return res.status(400).json({ error: 'Please enter your email or username.' });
+router.post('/forgot-password', async (req, res) => {
+  try {
+    const { identifier } = req.body || {};
+    const loginId = String(identifier || '').trim().toLowerCase();
+    if (!loginId) {
+      return res.status(400).json({ error: 'Please enter your email or username.' });
+    }
+
+    const user = await getOne(
+      'SELECT id, email, name FROM users WHERE LOWER(email) = $1 OR LOWER(username) = $2',
+      [loginId, loginId]
+    );
+
+    if (!user) {
+      return res.status(404).json({ error: 'No matching account found for that email or username.' });
+    }
+
+    const rawCode = String(crypto.randomInt(100000, 999999));
+    const codeHash = bcrypt.hashSync(rawCode, 8);
+    const expiresAt = new Date(Date.now() + 15 * 60 * 1000).toISOString();
+
+    await query('UPDATE password_reset_tokens SET used = 1 WHERE user_id = $1', [user.id]);
+    await query(
+      'INSERT INTO password_reset_tokens (user_id, reset_code_hash, expires_at) VALUES ($1, $2, $3)',
+      [user.id, codeHash, expiresAt]
+    );
+
+    return res.json({
+      message: '6-digit verification code generated (expires in 15 minutes).',
+      localResetCode: rawCode,
+    });
+  } catch (err) {
+    console.error('Forgot password error:', err);
+    return res.status(500).json({ error: 'Failed to generate reset code.' });
   }
-
-  const user = db
-    .prepare('SELECT id, email, name FROM users WHERE LOWER(email) = ? OR LOWER(username) = ?')
-    .get(loginId, loginId);
-
-  if (!user) {
-    return res.status(404).json({ error: 'No matching account found for that email or username.' });
-  }
-
-  const rawCode = String(crypto.randomInt(100000, 999999));
-  const codeHash = bcrypt.hashSync(rawCode, 8);
-  const expiresAt = new Date(Date.now() + 15 * 60 * 1000).toISOString();
-
-  db.prepare('UPDATE password_reset_tokens SET used = 1 WHERE user_id = ?').run(user.id);
-  db.prepare(
-    'INSERT INTO password_reset_tokens (user_id, reset_code_hash, expires_at) VALUES (?, ?, ?)'
-  ).run(user.id, codeHash, expiresAt);
-
-  return res.json({
-    message: '6-digit verification code generated (expires in 15 minutes).',
-    // Displayed locally because no external SMTP mail server is configured in local prototype mode
-    localResetCode: rawCode,
-  });
 });
 
-router.post('/reset-password', (req, res) => {
-  const { identifier, code, newPassword, confirmPassword } = req.body || {};
-  const loginId = String(identifier || '').trim().toLowerCase();
-  if (!loginId || !code || !newPassword) {
-    return res.status(400).json({ error: 'Identifier, reset code, and new password are required.' });
-  }
-  if (String(newPassword).length < 6) {
-    return res.status(400).json({ error: 'New password must be at least 6 characters.' });
-  }
-  if (confirmPassword !== undefined && newPassword !== confirmPassword) {
-    return res.status(400).json({ error: 'Passwords do not match.' });
-  }
+router.post('/reset-password', async (req, res) => {
+  try {
+    const { identifier, code, newPassword, confirmPassword } = req.body || {};
+    const loginId = String(identifier || '').trim().toLowerCase();
+    if (!loginId || !code || !newPassword) {
+      return res.status(400).json({ error: 'Identifier, reset code, and new password are required.' });
+    }
+    if (String(newPassword).length < 6) {
+      return res.status(400).json({ error: 'New password must be at least 6 characters.' });
+    }
+    if (confirmPassword !== undefined && newPassword !== confirmPassword) {
+      return res.status(400).json({ error: 'Passwords do not match.' });
+    }
 
-  const user = db
-    .prepare('SELECT id FROM users WHERE LOWER(email) = ? OR LOWER(username) = ?')
-    .get(loginId, loginId);
-  if (!user) {
-    return res.status(404).json({ error: 'Account not found.' });
-  }
+    const user = await getOne(
+      'SELECT id FROM users WHERE LOWER(email) = $1 OR LOWER(username) = $2',
+      [loginId, loginId]
+    );
+    if (!user) {
+      return res.status(404).json({ error: 'Account not found.' });
+    }
 
-  const tokenRow = db
-    .prepare(
+    const tokenRow = await getOne(
       `SELECT * FROM password_reset_tokens
-       WHERE user_id = ? AND used = 0
-       ORDER BY id DESC LIMIT 1`
-    )
-    .get(user.id);
+       WHERE user_id = $1 AND used = 0
+       ORDER BY id DESC LIMIT 1`,
+      [user.id]
+    );
 
-  if (!tokenRow || new Date(tokenRow.expires_at) < new Date()) {
-    return res.status(400).json({ error: 'Reset code is invalid or expired.' });
+    if (!tokenRow || new Date(tokenRow.expires_at) < new Date()) {
+      return res.status(400).json({ error: 'Reset code is invalid or expired.' });
+    }
+
+    if (!bcrypt.compareSync(String(code).trim(), tokenRow.reset_code_hash)) {
+      return res.status(400).json({ error: 'Incorrect reset code.' });
+    }
+
+    const newHash = bcrypt.hashSync(newPassword, 10);
+    await withTransaction(async (client) => {
+      await client.query('UPDATE users SET password_hash = $1 WHERE id = $2', [newHash, user.id]);
+      await client.query('UPDATE password_reset_tokens SET used = 1 WHERE id = $1', [tokenRow.id]);
+    });
+
+    return res.json({ message: 'Password updated successfully. You can now sign in.' });
+  } catch (err) {
+    console.error('Reset password error:', err);
+    return res.status(500).json({ error: 'Failed to reset password.' });
   }
-
-  if (!bcrypt.compareSync(String(code).trim(), tokenRow.reset_code_hash)) {
-    return res.status(400).json({ error: 'Incorrect reset code.' });
-  }
-
-  const newHash = bcrypt.hashSync(newPassword, 10);
-  db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(newHash, user.id);
-  db.prepare('UPDATE password_reset_tokens SET used = 1 WHERE id = ?').run(tokenRow.id);
-
-  return res.json({ message: 'Password updated successfully. You can now sign in.' });
 });
 
-router.get('/me', authenticateToken, (req, res) => {
-  return res.json({ user: hydrateUserProfile(req.user) });
+router.get('/me', authenticateToken, async (req, res) => {
+  try {
+    return res.json({ user: await hydrateUserProfile(req.user) });
+  } catch (err) {
+    console.error('Get me error:', err);
+    return res.status(500).json({ error: 'Failed to load profile.' });
+  }
 });
 
-router.get('/caregivers', (req, res) => {
-  const caregivers = db
-    .prepare("SELECT id, name, email, phone, specialty FROM users WHERE role = 'caregiver' ORDER BY id ASC")
-    .all();
-  return res.json({ caregivers });
+router.get('/caregivers', async (req, res) => {
+  try {
+    const caregivers = await getAll(
+      "SELECT id, name, email, phone, specialty FROM users WHERE role = 'caregiver' ORDER BY id ASC"
+    );
+    return res.json({ caregivers });
+  } catch (err) {
+    console.error('Get caregivers error:', err);
+    return res.status(500).json({ error: 'Failed to load caregivers.' });
+  }
 });
 
 module.exports = router;

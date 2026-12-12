@@ -1,8 +1,8 @@
 const jwt = require('jsonwebtoken');
 const config = require('../config');
-const db = require('../db');
+const { getOne } = require('../db');
 
-function authenticateToken(req, res, next) {
+async function authenticateToken(req, res, next) {
   const authHeader = req.headers.authorization;
   const token = authHeader && authHeader.startsWith('Bearer ') ? authHeader.slice(7) : null;
 
@@ -12,9 +12,10 @@ function authenticateToken(req, res, next) {
 
   try {
     const payload = jwt.verify(token, config.jwtSecret);
-    const user = db
-      .prepare('SELECT id, name, username, email, role, phone, specialty, created_at FROM users WHERE id = ?')
-      .get(payload.sub);
+    const user = await getOne(
+      'SELECT id, name, username, email, role, phone, specialty, created_at FROM users WHERE id = $1',
+      [payload.sub]
+    );
 
     if (!user) {
       return res.status(401).json({ error: 'User account no longer exists.' });

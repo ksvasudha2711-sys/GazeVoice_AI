@@ -1,7 +1,7 @@
 const { Server } = require('socket.io');
 const jwt = require('jsonwebtoken');
 const config = require('./config');
-const db = require('./db');
+const { getOne, getAll } = require('./db');
 
 const activeUsers = new Map(); // userId -> Set<socketId>
 
@@ -14,7 +14,7 @@ function initSocket(httpServer) {
     },
   });
 
-  io.use((socket, next) => {
+  io.use(async (socket, next) => {
     const token = socket.handshake.auth?.token || socket.handshake.query?.token;
     if (!token) {
       return next(new Error('Authentication required for real-time connection.'));
@@ -22,9 +22,10 @@ function initSocket(httpServer) {
 
     try {
       const payload = jwt.verify(token, config.jwtSecret);
-      const user = db
-        .prepare('SELECT id, name, username, email, role FROM users WHERE id = ?')
-        .get(payload.sub);
+      const user = await getOne(
+        'SELECT id, name, username, email, role FROM users WHERE id = $1',
+        [payload.sub]
+      );
       if (!user) {
         return next(new Error('Invalid user.'));
       }
@@ -35,7 +36,7 @@ function initSocket(httpServer) {
     }
   });
 
-  io.on('connection', (socket) => {
+  io.on('connection', async (socket) => {
     const { id, role } = socket.user;
 
     if (!activeUsers.has(id)) {
@@ -46,13 +47,13 @@ function initSocket(httpServer) {
     socket.join(`user:${id}`);
     socket.join(`role:${role}`);
 
-    io.emit('presence:update', getOnlinePresence());
+    io.emit('presence:update', await getOnlinePresence());
 
-    socket.on('presence:ping', () => {
-      socket.emit('presence:update', getOnlinePresence());
+    socket.on('presence:ping', async () => {
+      socket.emit('presence:update', await getOnlinePresence());
     });
 
-    socket.on('disconnect', () => {
+    socket.on('disconnect', async () => {
       const sockets = activeUsers.get(id);
       if (sockets) {
         sockets.delete(socket.id);
@@ -60,27 +61,32 @@ function initSocket(httpServer) {
           activeUsers.delete(id);
         }
       }
-      io.emit('presence:update', getOnlinePresence());
+      io.emit('presence:update', await getOnlinePresence());
     });
   });
 
   return io;
 }
 
-function getOnlinePresence() {
+async function getOnlinePresence() {
   const onlineCaregiverIds = [];
   const onlineDoctorIds = [];
   const onlineFamilyIds = [];
   const onlinePatientIds = [];
 
+  const activeIds = [];
   for (const [userId, sockets] of activeUsers.entries()) {
-    if (sockets.size === 0) continue;
-    const row = db.prepare('SELECT role FROM users WHERE id = ?').get(userId);
-    if (!row) continue;
-    if (row.role === 'caregiver') onlineCaregiverIds.push(userId);
-    if (row.role === 'doctor') onlineDoctorIds.push(userId);
-    if (row.role === 'family_member') onlineFamilyIds.push(userId);
-    if (row.role === 'patient') onlinePatientIds.push(userId);
+    if (sockets.size > 0) activeIds.push(Number(userId));
+  }
+
+  if (activeIds.length > 0) {
+    const rows = await getAll('SELECT id, role FROM users WHERE id = ANY($1::int[])', [activeIds]);
+    for (const row of rows) {
+      if (row.role === 'caregiver') onlineCaregiverIds.push(row.id);
+      if (row.role === 'doctor') onlineDoctorIds.push(row.id);
+      if (row.role === 'family_member') onlineFamilyIds.push(row.id);
+      if (row.role === 'patient') onlinePatientIds.push(row.id);
+    }
   }
 
   return {
@@ -103,14 +109,9 @@ function isAnyUserOnline(userIds = []) {
   return userIds.some((id) => isUserOnline(id));
 }
 
-function hasAnyCaregiverOnline() {
-  return getOnlinePresence().caregiversOnlineCount > 0;
-}
-
 module.exports = {
   initSocket,
   getOnlinePresence,
   isUserOnline,
   isAnyUserOnline,
-  hasAnyCaregiverOnline,
 };

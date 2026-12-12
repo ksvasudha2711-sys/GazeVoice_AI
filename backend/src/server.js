@@ -2,7 +2,8 @@ const http = require('http');
 const express = require('express');
 const cors = require('cors');
 const config = require('./config');
-require('./db'); // Ensure schema & seed initialize at startup
+const { initDatabase } = require('./db');
+const { testConnection } = require('./postgres');
 const { initSocket, getOnlinePresence } = require('./socket');
 
 const authRoutes = require('./routes/auth');
@@ -28,19 +29,24 @@ app.use(
 );
 app.use(express.json({ limit: '1mb' }));
 
-app.get('/api/health', (req, res) => {
-  res.json({
-    status: 'ok',
-    service: 'GazeVoice AI Backend',
-    timestamp: new Date().toISOString(),
-    presence: getOnlinePresence(),
-  });
+app.get('/api/health', async (req, res) => {
+  try {
+    const presence = await getOnlinePresence();
+    res.json({
+      status: 'ok',
+      database: 'neon-postgresql',
+      service: 'GazeVoice AI Backend',
+      timestamp: new Date().toISOString(),
+      presence,
+    });
+  } catch (err) {
+    res.status(500).json({ status: 'error', error: err.message });
+  }
 });
 
 app.use('/api/auth', authRoutes);
 app.use('/api/patient', patientRoutes);
 app.use('/api/alerts', alertRoutes);
-// Keep /api/caregiver working identically while exposing unified /api/team for Doctor, Family, and Caregiver
 app.use('/api/caregiver', teamRoutes);
 app.use('/api/team', teamRoutes);
 app.use('/api/links', linksRoutes);
@@ -58,6 +64,17 @@ app.use((err, req, res, next) => {
   res.status(500).json({ error: 'Internal server error.' });
 });
 
-server.listen(config.port, () => {
-  console.log(`GazeVoice AI backend running on http://localhost:${config.port}`);
-});
+async function startServer() {
+  try {
+    await testConnection();
+    await initDatabase();
+    server.listen(config.port, () => {
+      console.log(`GazeVoice AI backend running on http://localhost:${config.port}`);
+    });
+  } catch (err) {
+    console.error('Failed to start GazeVoice AI backend:', err.message);
+    process.exit(1);
+  }
+}
+
+startServer();
