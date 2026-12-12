@@ -61,7 +61,9 @@ CREATE TABLE IF NOT EXISTS patient_settings (
   crying_detection_enabled INTEGER NOT NULL DEFAULT 1,
   visibility_monitoring_enabled INTEGER NOT NULL DEFAULT 1,
   visibility_grace_sec INTEGER NOT NULL DEFAULT 8,
-  crying_cooldown_sec INTEGER NOT NULL DEFAULT 120
+  crying_cooldown_sec INTEGER NOT NULL DEFAULT 120,
+  learned_baseline_ear DOUBLE PRECISION NOT NULL DEFAULT 0.29,
+  learned_blink_samples INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS patient_caregiver_assignments (

@@ -8,7 +8,7 @@ const EyeTrackingContext = createContext(null);
 const CALIBRATION_STORAGE_KEY = 'gv_gaze_calibration_v2';
 
 export function EyeTrackingProvider({ children }) {
-  const { settings } = useAccessibility();
+  const { settings, updateSettings } = useAccessibility();
   const { user } = useAuth();
   const engineRef = useRef(new EyeTrackingEngine());
   const streamRef = useRef(null);
@@ -16,6 +16,11 @@ export function EyeTrackingProvider({ children }) {
   const canvasElRef = useRef(null);
   const rafRef = useRef(null);
   const hiddenVideoRef = useRef(null);
+  const updateSettingsRef = useRef(updateSettings);
+
+  useEffect(() => {
+    updateSettingsRef.current = updateSettings;
+  }, [updateSettings]);
 
   // Target registry for gaze hit-testing across active page
   const targetsRef = useRef(new Map());
@@ -35,10 +40,12 @@ export function EyeTrackingProvider({ children }) {
   const gestureLongBlinksRef = useRef([]); // timestamps of long blinks >= 900ms
   const lastGestureSosAtRef = useRef(0);
 
-  // Visibility monitoring refs
+  // Visibility monitoring & learned baseline persistence refs
   const missingSinceRef = useRef(null);
   const notifiedNotVisibleRef = useRef(false);
   const lastCryingSentAtRef = useRef(0);
+  const lastSyncedBaselineSamplesRef = useRef(0);
+  const lastBaselineSyncAtRef = useRef(0);
 
   const [cameraStatus, setCameraStatus] = useState('idle');
   const [cameraError, setCameraError] = useState('');
@@ -68,6 +75,18 @@ export function EyeTrackingProvider({ children }) {
       engineRef.current.setCalibrationModel(calibrationInfo);
     }
   }, [calibrationInfo]);
+
+  useEffect(() => {
+    const serverSamples = Number(settings.learned_blink_samples || 0);
+    const serverEar = Number(settings.learned_baseline_ear || 0.29);
+    if (
+      lastSyncedBaselineSamplesRef.current === 0 ||
+      serverSamples >= lastSyncedBaselineSamplesRef.current
+    ) {
+      engineRef.current.setBaselineEAR(serverEar, serverSamples);
+      lastSyncedBaselineSamplesRef.current = serverSamples;
+    }
+  }, [settings.learned_baseline_ear, settings.learned_blink_samples]);
 
   const [gazePoint, setGazePoint] = useState({ x: 0.5, y: 0.5, direction: 'Center' });
   const [hoveredTargetId, setHoveredTargetId] = useState(null);
@@ -101,8 +120,10 @@ export function EyeTrackingProvider({ children }) {
     confidence: 0,
     mar: 0,
     isMoving: false,
+    feedback: '',
   });
   const [lastLipCommand, setLastLipCommand] = useState(null);
+  const clearLastLipCommand = useCallback(() => setLastLipCommand(null), []);
   const [cryingState, setCryingState] = useState({
     possibleCrying: false,
     confidence: 0,
@@ -524,18 +545,26 @@ export function EyeTrackingProvider({ children }) {
                   }));
                 }
 
-                // Silent Emergency Gesture: track intentional blinks (>= 260ms, < 2000ms)
-                if (silentGestureEnabled && closedFor >= 260 && closedFor < 2000) {
+                // Silent Emergency Gesture: track intentional blinks with duration + inter-blink gap validation
+                const minGestureBlinkMs = Math.max(300, Math.round(blinkThresholdMs * 0.65));
+                if (silentGestureEnabled && closedFor >= minGestureBlinkMs && closedFor < 2200) {
                   const epochNow = Date.now();
-                  gestureBlinkTimestampsRef.current = [
-                    ...gestureBlinkTimestampsRef.current.filter((t) => epochNow - t <= 4200),
-                    epochNow,
-                  ];
+                  const prevBlinks = gestureBlinkTimestampsRef.current.filter(
+                    (t) => epochNow - t <= 4500
+                  );
+                  if (prevBlinks.length === 0 || epochNow - prevBlinks[prevBlinks.length - 1] >= 150) {
+                    gestureBlinkTimestampsRef.current = [...prevBlinks, epochNow];
+                  }
                   if (closedFor >= 900) {
-                    gestureLongBlinksRef.current = [
-                      ...gestureLongBlinksRef.current.filter((t) => epochNow - t <= 3500),
-                      epochNow,
-                    ];
+                    const prevLongs = gestureLongBlinksRef.current.filter(
+                      (t) => epochNow - t <= 3800
+                    );
+                    if (
+                      prevLongs.length === 0 ||
+                      epochNow - prevLongs[prevLongs.length - 1] >= 200
+                    ) {
+                      gestureLongBlinksRef.current = [...prevLongs, epochNow];
+                    }
                   }
 
                   const recent3 = gestureBlinkTimestampsRef.current.length;
@@ -577,6 +606,28 @@ export function EyeTrackingProvider({ children }) {
               blinkDurationMs,
               intentionalProgress,
             }));
+
+            // Persist gradual individual blink baseline in Neon PostgreSQL when consented
+            if (
+              settings.behaviour_learning_enabled &&
+              user?.role === 'patient' &&
+              Number.isFinite(frame.validBaselineSamples)
+            ) {
+              const epochNow = Date.now();
+              if (
+                frame.validBaselineSamples - lastSyncedBaselineSamplesRef.current >= 150 &&
+                epochNow - lastBaselineSyncAtRef.current >= 20000
+              ) {
+                lastSyncedBaselineSamplesRef.current = frame.validBaselineSamples;
+                lastBaselineSyncAtRef.current = epochNow;
+                updateSettingsRef
+                  .current?.({
+                    learned_baseline_ear: frame.baselineEAR,
+                    learned_blink_samples: frame.validBaselineSamples,
+                  })
+                  .catch(() => {});
+              }
+            }
 
             // --- 3. EXPERIMENTAL LIP MOVEMENT COMMUNICATION ---
             if (frame.lipAnalysis) {
@@ -725,6 +776,7 @@ export function EyeTrackingProvider({ children }) {
     settings.lip_movement_enabled,
     settings.crying_detection_enabled,
     settings.silent_gesture_enabled,
+    settings.behaviour_learning_enabled,
     user,
     dispatchSilentGestureSOS,
     reportVisibilityToBackend,
@@ -761,6 +813,7 @@ export function EyeTrackingProvider({ children }) {
         gestureState,
         lipState,
         lastLipCommand,
+        clearLastLipCommand,
         cryingState,
         visibilityState,
         enableCamera,

@@ -10,6 +10,11 @@ function generateInviteCode(prefix = 'GV') {
 
 async function initDatabase() {
   await pool.query(PG_SCHEMA_SQL);
+  await pool.query(`
+    ALTER TABLE patient_settings
+      ADD COLUMN IF NOT EXISTS learned_baseline_ear DOUBLE PRECISION NOT NULL DEFAULT 0.29,
+      ADD COLUMN IF NOT EXISTS learned_blink_samples INTEGER NOT NULL DEFAULT 0;
+  `);
   await seedDatabaseIfEmpty();
 }
 

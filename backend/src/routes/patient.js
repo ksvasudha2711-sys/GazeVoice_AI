@@ -193,6 +193,8 @@ router.get('/settings', authenticateToken, async (req, res) => {
           visibility_monitoring_enabled: 1,
           visibility_grace_sec: 8,
           crying_cooldown_sec: 120,
+          learned_baseline_ear: 0.29,
+          learned_blink_samples: 0,
         },
       });
     }
@@ -241,7 +243,18 @@ router.put('/settings', authenticateToken, requireRole('patient'), async (req, r
       visibility_monitoring_enabled,
       visibility_grace_sec,
       crying_cooldown_sec,
+      learned_baseline_ear,
+      learned_blink_samples,
     } = req.body || {};
+
+    const clampedBaselineEar =
+      learned_baseline_ear !== undefined
+        ? Math.max(0.21, Math.min(0.39, Number(learned_baseline_ear)))
+        : current.learned_baseline_ear ?? 0.29;
+    const nextSamples =
+      learned_blink_samples !== undefined
+        ? Math.max(0, Number(learned_blink_samples))
+        : current.learned_blink_samples ?? 0;
 
     const settings = await getOne(
       `UPDATE patient_settings
@@ -260,8 +273,10 @@ router.put('/settings', authenticateToken, requireRole('patient'), async (req, r
            visibility_monitoring_enabled = $13,
            visibility_grace_sec = $14,
            crying_cooldown_sec = $15,
+           learned_baseline_ear = $16,
+           learned_blink_samples = $17,
            updated_at = NOW()
-       WHERE patient_id = $16
+       WHERE patient_id = $18
        RETURNING *`,
       [
         text_scale !== undefined ? text_scale : current.text_scale,
@@ -307,6 +322,8 @@ router.put('/settings', authenticateToken, requireRole('patient'), async (req, r
         crying_cooldown_sec !== undefined
           ? Math.max(30, Math.min(600, Number(crying_cooldown_sec)))
           : current.crying_cooldown_sec,
+        clampedBaselineEar,
+        nextSamples,
         patientId,
       ]
     );
@@ -371,6 +388,20 @@ router.post('/communication', authenticateToken, requireRole('patient'), async (
     const status = needsAttention ? 'pending' : 'sent';
     const nowIso = new Date().toISOString();
     const cleanMsg = String(message).trim();
+
+    // Prevent rapid duplicate messages within 2 seconds
+    const dupCutoff = new Date(Date.now() - 2000).toISOString();
+    const recentDup = await getOne(
+      `SELECT cm.*, u.name AS patient_name
+       FROM communication_messages cm
+       JOIN users u ON u.id = cm.patient_id
+       WHERE cm.patient_id = $1 AND cm.message = $2 AND cm.created_at >= $3
+       ORDER BY cm.id DESC LIMIT 1`,
+      [req.user.id, cleanMsg, dupCutoff]
+    );
+    if (recentDup) {
+      return res.status(200).json({ log: recentDup, deduplicated: true, notifiedCount: 0 });
+    }
 
     const inserted = await getOne(
       `INSERT INTO communication_messages (patient_id, message, category, input_method, spoken, status, created_at)

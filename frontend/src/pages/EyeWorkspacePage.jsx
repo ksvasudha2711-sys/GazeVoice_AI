@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   ArrowLeft,
@@ -31,6 +31,8 @@ export default function EyeWorkspacePage() {
     startTracking,
     stopTracking,
     setCalibrationOpen,
+    lastLipCommand,
+    clearLastLipCommand,
   } = useEyeTracking();
 
   const [sentence, setSentence] = useState('');
@@ -39,6 +41,9 @@ export default function EyeWorkspacePage() {
   const [caregiverName, setCaregiverName] = useState('Assigned Caregiver');
   const [sosModalTick, setSosModalTick] = useState(0);
   const [syncError, setSyncError] = useState('');
+  const [deliveryState, setDeliveryState] = useState({ status: 'idle', message: '', detail: '' });
+  const [pendingLipPhrase, setPendingLipPhrase] = useState(null);
+  const lastSentMessageRef = useRef({ text: '', at: 0 });
 
   useEffect(() => {
     Promise.all([apiRequest('/api/patient/profile'), apiRequest('/api/alerts')])
@@ -51,16 +56,43 @@ export default function EyeWorkspacePage() {
       });
   }, []);
 
+  useEffect(() => {
+    if (!lastLipCommand?.command) return;
+    const phraseMap = {
+      WATER: 'I NEED WATER',
+      HELP: 'I NEED HELP',
+      YES: 'YES',
+      PAIN: 'I AM IN PAIN',
+    };
+    const spokenText = phraseMap[lastLipCommand.command] || lastLipCommand.command;
+    setPendingLipPhrase({
+      command: lastLipCommand.command,
+      phrase: spokenText,
+      confidence: lastLipCommand.confidence || 0,
+      at: lastLipCommand.at || Date.now(),
+    });
+  }, [lastLipCommand]);
+
   const handleSpeakPhrase = async ({ text, category, method }) => {
     const clean = String(text || '').trim();
     if (!clean) return;
+    const nowMs = Date.now();
+    if (
+      lastSentMessageRef.current.text === clean &&
+      nowMs - lastSentMessageRef.current.at < 2000
+    ) {
+      return;
+    }
+    lastSentMessageRef.current = { text: clean, at: nowMs };
+
     setActiveSentence(clean);
+    setDeliveryState({ status: 'sending', message: clean, detail: 'Sending...' });
     speechEngine.speak(clean, {
       rate: settings.speech_rate,
       voiceName: settings.speech_voice,
     });
     try {
-      await apiRequest('/api/patient/communication', {
+      const res = await apiRequest('/api/patient/communication', {
         method: 'POST',
         body: {
           message: clean,
@@ -71,10 +103,16 @@ export default function EyeWorkspacePage() {
         },
       });
       setSyncError('');
+      setDeliveryState({
+        status: 'sent',
+        message: clean,
+        detail: res?.deduplicated ? 'Already Saved' : 'Saved & Sent',
+      });
     } catch (err) {
       setSyncError(
         err?.message || 'Spoken locally, but failed to deliver request to backend server.'
       );
+      setDeliveryState({ status: 'failed', message: clean, detail: 'Delivery Failed' });
     }
   };
 
@@ -178,6 +216,21 @@ export default function EyeWorkspacePage() {
             workspaceMode
             sentence={sentence}
             onSentenceChange={setSentence}
+            deliveryState={deliveryState}
+            pendingLipPhrase={pendingLipPhrase}
+            onConfirmLipPhrase={(item) => {
+              setPendingLipPhrase(null);
+              clearLastLipCommand();
+              handleSpeakPhrase({
+                text: item.phrase,
+                category: 'experimental_lip',
+                method: 'lip_movement_experimental',
+              });
+            }}
+            onCancelLipPhrase={() => {
+              setPendingLipPhrase(null);
+              clearLastLipCommand();
+            }}
             onTriggerPhrase={handleSpeakPhrase}
             onSpeakCustom={(text, method) =>
               handleSpeakPhrase({ text, category: 'custom_sentence', method })

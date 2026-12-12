@@ -18,6 +18,8 @@ const DEFAULT_SETTINGS = {
   visibility_monitoring_enabled: 1,
   visibility_grace_sec: 8,
   crying_cooldown_sec: 120,
+  learned_baseline_ear: 0.29,
+  learned_blink_samples: 0,
 };
 
 const AccessibilityContext = createContext(null);

@@ -498,7 +498,7 @@ router.get('/behaviour', authenticateToken, async (req, res) => {
 
     const targetPatientId = authorizedIds[0];
     const pSettings = await getOne(
-      'SELECT behaviour_learning_enabled FROM patient_settings WHERE patient_id = $1',
+      'SELECT behaviour_learning_enabled, learned_baseline_ear, learned_blink_samples FROM patient_settings WHERE patient_id = $1',
       [targetPatientId]
     );
 
@@ -506,14 +506,19 @@ router.get('/behaviour', authenticateToken, async (req, res) => {
       return res.json({
         enabled: false,
         patientId: targetPatientId,
+        learnedBaselineEAR: Number(pSettings.learned_baseline_ear ?? 0.29),
+        learnedBlinkSamples: Number(pSettings.learned_blink_samples ?? 0),
         topMessages: [],
         peakHours: [],
+        activityPatterns: [],
         observations: [
           {
             kind: 'privacy_notice',
             text: 'Personalized behaviour learning is currently paused by patient consent settings.',
           },
         ],
+        recordedObservations: [],
+        aiSuggestions: [],
       });
     }
 
@@ -527,6 +532,7 @@ router.get('/behaviour', authenticateToken, async (req, res) => {
 
     const msgCounts = new Map();
     const hourCounts = new Map();
+    const periodCounts = { Morning: 0, Afternoon: 0, Evening: 0, Night: 0 };
     const nowMs = Date.now();
     let todayCount = 0;
     let past7DaysCount = 0;
@@ -534,6 +540,12 @@ router.get('/behaviour', authenticateToken, async (req, res) => {
     for (const r of rows) {
       msgCounts.set(r.label, (msgCounts.get(r.label) || 0) + 1);
       hourCounts.set(r.hour_of_day, (hourCounts.get(r.hour_of_day) || 0) + 1);
+
+      const h = Number(r.hour_of_day);
+      if (h >= 6 && h < 12) periodCounts.Morning += 1;
+      else if (h >= 12 && h < 18) periodCounts.Afternoon += 1;
+      else if (h >= 18) periodCounts.Evening += 1;
+      else periodCounts.Night += 1;
 
       const ageHours = (nowMs - new Date(r.created_at).getTime()) / 3600000;
       if (ageHours <= 24) todayCount += 1;
@@ -554,7 +566,13 @@ router.get('/behaviour', authenticateToken, async (req, res) => {
         count,
       }));
 
+    const activityPatterns = Object.entries(periodCounts)
+      .filter(([, count]) => count > 0)
+      .map(([period, count]) => ({ period, count }));
+
     const avgDaily7d = Math.round((past7DaysCount / 7) * 10) / 10;
+    const learnedBaselineEAR = Number(pSettings?.learned_baseline_ear ?? 0.29);
+    const learnedBlinkSamples = Number(pSettings?.learned_blink_samples ?? 0);
     const observations = [];
 
     if (rows.length > 0 && topMessages[0]) {
@@ -569,15 +587,21 @@ router.get('/behaviour', authenticateToken, async (req, res) => {
         text: `Highest communication activity observed around ${peakHours[0].label}.`,
       });
     }
+    if (learnedBlinkSamples > 0) {
+      observations.push({
+        kind: 'observed_pattern',
+        text: `Individual resting eye-blink EAR baseline calibrated at ${learnedBaselineEAR.toFixed(3)} from ${learnedBlinkSamples} valid open-eye samples.`,
+      });
+    }
     if (avgDaily7d >= 2 && todayCount > avgDaily7d * 1.8) {
       observations.push({
         kind: 'ai_suggestion',
-        text: `Activity frequency today (${todayCount}) is higher than the 7-day daily average (${avgDaily7d}). Consider checking patient comfort.`,
+        text: `Activity frequency today (${todayCount}) is higher than the 7-day daily average (${avgDaily7d}). Non-diagnostic suggestion: consider checking patient comfort.`,
       });
     } else if (avgDaily7d >= 2 && todayCount === 0) {
       observations.push({
         kind: 'ai_suggestion',
-        text: `No communication selections recorded in the last 24h compared to 7-day average (${avgDaily7d}/day). Verify eye-tracking comfort if needed.`,
+        text: `No communication selections recorded in the last 24h compared to 7-day average (${avgDaily7d}/day). Non-diagnostic suggestion: verify eye-tracking comfort if needed.`,
       });
     } else if (rows.length === 0) {
       observations.push({
@@ -592,9 +616,14 @@ router.get('/behaviour', authenticateToken, async (req, res) => {
       totalRecorded: rows.length,
       todayCount,
       avgDaily7d,
+      learnedBaselineEAR,
+      learnedBlinkSamples,
       topMessages,
       peakHours,
+      activityPatterns,
       observations,
+      recordedObservations: observations.filter((o) => o.kind !== 'ai_suggestion'),
+      aiSuggestions: observations.filter((o) => o.kind === 'ai_suggestion'),
     });
   } catch (err) {
     console.error('Get behaviour summary error:', err);

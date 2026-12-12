@@ -207,6 +207,21 @@ export default function IntegratedCareSection({ patientId = null }) {
             </div>
           )}
 
+          {(behaviour?.peakHours?.length > 0 || Number(behaviour?.learnedBlinkSamples) > 0) && (
+            <div className="flex flex-wrap gap-2 text-[11px] text-slate-300">
+              {behaviour?.peakHours?.length > 0 && (
+                <span className="gv-pill bg-[#22D3EE]/10 border-[#22D3EE]/30 text-[#22D3EE]">
+                  Peak Hours: {behaviour.peakHours.map((p) => `${p.label} (${p.count})`).join(', ')}
+                </span>
+              )}
+              {Number(behaviour?.learnedBlinkSamples) > 0 && (
+                <span className="gv-pill bg-[#A78BFA]/10 border-[#A78BFA]/30 text-[#C4B5FD]">
+                  Blink EAR Baseline: {Number(behaviour.learnedBaselineEAR || 0.29).toFixed(3)} ({behaviour.learnedBlinkSamples} samples)
+                </span>
+              )}
+            </div>
+          )}
+
           <p className="text-[11px] text-slate-400">
             Learns only from consented communication activity. Does not make medical diagnoses.
           </p>

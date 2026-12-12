@@ -26,10 +26,11 @@ const PRIMARY_NEEDS = [
   { text: 'I NEED WATER', category: 'essential_need', icon: Droplets, accent: 'from-[#22D3EE]/20 to-[#20D6C2]/15 border-[#22D3EE]/40 text-cyan-100' },
   { text: 'I AM IN PAIN', category: 'medical', icon: HeartPulse, accent: 'from-rose-500/20 to-amber-500/15 border-rose-400/40 text-rose-100' },
   { text: 'I NEED HELP', category: 'assistance', icon: HandHelping, accent: 'from-amber-500/20 to-orange-500/15 border-amber-400/40 text-amber-100' },
-  { text: 'CALL MY CAREGIVER', category: 'assistance', icon: PhoneCall, accent: 'from-[#A78BFA]/20 to-[#22D3EE]/15 border-[#A78BFA]/40 text-purple-100' },
+  { text: 'CALL CAREGIVER', category: 'assistance', icon: PhoneCall, accent: 'from-[#A78BFA]/20 to-[#22D3EE]/15 border-[#A78BFA]/40 text-purple-100' },
   { text: 'I AM UNCOMFORTABLE', category: 'comfort', icon: AlertCircle, accent: 'from-amber-500/15 to-slate-700/20 border-amber-300/35 text-amber-100' },
   { text: 'I NEED FOOD', category: 'essential_need', icon: Utensils, accent: 'from-[#20D6C2]/20 to-emerald-500/15 border-[#20D6C2]/35 text-teal-100' },
   { text: 'I NEED MEDICAL ATTENTION', category: 'medical', icon: Stethoscope, accent: 'from-rose-600/25 to-rose-900/20 border-rose-500/45 text-rose-100' },
+  { text: 'I AM OKAY', category: 'social', icon: Check, accent: 'from-emerald-500/15 to-[#20D6C2]/15 border-emerald-400/35 text-emerald-100' },
   { text: 'THANK YOU', category: 'social', icon: Smile, accent: 'from-[#20D6C2]/15 to-[#A78BFA]/15 border-[#20D6C2]/35 text-teal-100' },
 ];
 
@@ -69,9 +70,18 @@ export default function CommunicationGrid({
   onTriggerPhrase,
   onSpeakCustom,
   workspaceMode = false,
+  deliveryState = null,
+  pendingLipPhrase = null,
+  onConfirmLipPhrase,
+  onCancelLipPhrase,
 }) {
-  const { trackingActive, hoveredTargetLabel, dwellProgress, blinkConfirmedFlash } =
-    useEyeTracking();
+  const {
+    trackingActive,
+    hoveredTargetLabel,
+    dwellProgress,
+    blinkConfirmedFlash,
+    lipState,
+  } = useEyeTracking();
   const [builderTab, setBuilderTab] = useState('phrases'); // phrases | words | keyboard
   const [lastSelected, setLastSelected] = useState('');
   const [lastMethod, setLastMethod] = useState('');
@@ -135,8 +145,66 @@ export default function CommunicationGrid({
               {lastMethod ? ` (${lastMethod.replace(/_/g, ' ')})` : ''}
             </span>
           )}
+          {deliveryState?.status && deliveryState.status !== 'idle' && (
+            <span
+              className={`gv-pill ${
+                deliveryState.status === 'sent'
+                  ? 'bg-emerald-500/15 border-emerald-400/40 text-emerald-200'
+                  : deliveryState.status === 'failed'
+                  ? 'bg-rose-500/20 border-rose-400/45 text-rose-200'
+                  : 'bg-[#22D3EE]/15 border-[#22D3EE]/35 text-[#22D3EE]'
+              }`}
+              title={deliveryState.detail || ''}
+            >
+              {deliveryState.status === 'sending'
+                ? 'Sending...'
+                : deliveryState.status === 'sent'
+                ? deliveryState.detail || 'Saved & Sent'
+                : deliveryState.detail || 'Delivery Failed'}
+            </span>
+          )}
         </div>
       </div>
+
+      {/* Experimental Lip Gesture Confirmation / Feedback Banner */}
+      {pendingLipPhrase && (
+        <div className="p-4 rounded-2xl border border-[#A78BFA]/45 bg-[#A78BFA]/12 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div>
+            <div className="text-xs font-semibold text-[#C4B5FD]">
+              Experimental Lip Gesture Recognized ({Math.round((pendingLipPhrase.confidence || 0) * 100)}% confidence)
+            </div>
+            <div className="text-sm font-bold text-white mt-0.5">
+              Confirm phrase: &ldquo;{pendingLipPhrase.phrase}&rdquo;
+            </div>
+          </div>
+          <div className="flex items-center gap-2.5">
+            <GazeTarget
+              id="lip-confirm-send"
+              label={`Confirm: ${pendingLipPhrase.phrase}`}
+              onSelect={() => onConfirmLipPhrase?.(pendingLipPhrase)}
+              className="gv-btn-primary py-2.5 px-4 text-xs"
+            >
+              <Check className="w-4 h-4" />
+              Confirm &amp; Speak
+            </GazeTarget>
+            <GazeTarget
+              id="lip-cancel-send"
+              label="Cancel Lip Phrase"
+              onSelect={() => onCancelLipPhrase?.()}
+              className="gv-btn-secondary py-2.5 px-4 text-xs"
+            >
+              <X className="w-4 h-4" />
+              Cancel
+            </GazeTarget>
+          </div>
+        </div>
+      )}
+
+      {!pendingLipPhrase && lipState?.status === 'unclear' && lipState?.feedback && (
+        <div className="px-4 py-2.5 rounded-xl border border-amber-500/35 bg-amber-500/10 text-xs text-amber-200">
+          Lip AI (Experimental): {lipState.feedback}
+        </div>
+      )}
 
       {/* 10 Large Selectable Need Buttons */}
       <div

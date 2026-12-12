@@ -148,9 +148,9 @@ export default function LiveEyeTrackingPanel({ compact = false }) {
           >
             Lip AI (Experimental):{' '}
             {lipState.status === 'recognized'
-              ? `${lipState.command} (${Math.round(lipState.confidence * 100)}%)`
+              ? `${lipState.command} (${Math.round(lipState.confidence * 100)}%) — Confirm below`
               : lipState.status === 'unclear'
-              ? 'Unclear movement (not guessed)'
+              ? lipState.feedback || 'Unclear movement (not guessed)'
               : 'Listening for clear gesture'}
           </span>
         )}

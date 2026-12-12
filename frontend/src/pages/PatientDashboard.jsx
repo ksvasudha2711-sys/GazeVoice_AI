@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   Clock,
@@ -27,7 +27,8 @@ import { speechEngine } from '../services/speechEngine';
 export default function PatientDashboard() {
   const { user } = useAuth();
   const { settings, updateSettings } = useAccessibility();
-  const { cameraStatus, trackingActive, lastLipCommand, gestureState } = useEyeTracking();
+  const { cameraStatus, trackingActive, lastLipCommand, clearLastLipCommand, gestureState } =
+    useEyeTracking();
   const { socket, presence } = useSocket();
 
   const [now, setNow] = useState(() => new Date());
@@ -39,6 +40,9 @@ export default function PatientDashboard() {
   const [stats, setStats] = useState(null);
   const [liveCaregiverBanner, setLiveCaregiverBanner] = useState(null);
   const [syncError, setSyncError] = useState('');
+  const [deliveryState, setDeliveryState] = useState({ status: 'idle', message: '', detail: '' });
+  const [pendingLipPhrase, setPendingLipPhrase] = useState(null);
+  const lastSentMessageRef = useRef({ text: '', at: 0 });
 
   useEffect(() => {
     const timer = setInterval(() => setNow(new Date()), 10000);
@@ -141,7 +145,7 @@ export default function PatientDashboard() {
     };
   }, [socket, settings.speech_rate, settings.speech_voice, settings.sound_feedback]);
 
-  // Speak & save experimental lip movement commands when recognized clearly
+  // Queue experimental lip movement commands for explicit patient confirmation (Confirm or Cancel)
   useEffect(() => {
     if (!lastLipCommand?.command) return;
     const phraseMap = {
@@ -151,13 +155,13 @@ export default function PatientDashboard() {
       PAIN: 'I AM IN PAIN',
     };
     const spokenText = phraseMap[lastLipCommand.command] || lastLipCommand.command;
-    speakAndSaveMessage({
-      text: spokenText,
-      category: 'experimental_lip',
-      method: 'lip_movement_experimental',
+    setPendingLipPhrase({
+      command: lastLipCommand.command,
+      phrase: spokenText,
+      confidence: lastLipCommand.confidence || 0,
+      at: lastLipCommand.at || Date.now(),
     });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [lastLipCommand?.at]);
+  }, [lastLipCommand]);
 
   // Visual confirmation when Silent Emergency Gesture triggers SOS
   useEffect(() => {
@@ -171,7 +175,18 @@ export default function PatientDashboard() {
   const speakAndSaveMessage = async ({ text, category = 'phrase', method = 'manual_fallback' }) => {
     const clean = String(text || '').trim();
     if (!clean) return;
+
+    const nowMs = Date.now();
+    if (
+      lastSentMessageRef.current.text === clean &&
+      nowMs - lastSentMessageRef.current.at < 2000
+    ) {
+      return;
+    }
+    lastSentMessageRef.current = { text: clean, at: nowMs };
+
     setActiveSentence(clean);
+    setDeliveryState({ status: 'sending', message: clean, detail: 'Sending...' });
 
     speechEngine.speak(clean, {
       rate: settings.speech_rate,
@@ -189,15 +204,21 @@ export default function PatientDashboard() {
           notify_caregiver: category !== 'response' && category !== 'social',
         },
       });
-      if (res?.log) {
-        setSyncError('');
+      setSyncError('');
+      setDeliveryState({
+        status: 'sent',
+        message: clean,
+        detail: res?.deduplicated ? 'Already Saved' : 'Saved & Sent',
+      });
+      if (res?.log && !res?.deduplicated) {
         setCommunications((prev) => [res.log, ...prev]);
         apiRequest('/api/patient/stats').then(setStats).catch(() => {});
       }
     } catch (err) {
-      setSyncError(
-        err?.message || 'Message was spoken locally, but could not be saved or sent to caregiver.'
-      );
+      const msg =
+        err?.message || 'Message was spoken locally, but could not be saved or sent to caregiver.';
+      setSyncError(msg);
+      setDeliveryState({ status: 'failed', message: clean, detail: 'Delivery Failed' });
     }
   };
 
@@ -389,6 +410,21 @@ export default function PatientDashboard() {
         <CommunicationGrid
           sentence={sentence}
           onSentenceChange={setSentence}
+          deliveryState={deliveryState}
+          pendingLipPhrase={pendingLipPhrase}
+          onConfirmLipPhrase={(item) => {
+            setPendingLipPhrase(null);
+            clearLastLipCommand();
+            speakAndSaveMessage({
+              text: item.phrase,
+              category: 'experimental_lip',
+              method: 'lip_movement_experimental',
+            });
+          }}
+          onCancelLipPhrase={() => {
+            setPendingLipPhrase(null);
+            clearLastLipCommand();
+          }}
           onTriggerPhrase={({ text, category, method }) =>
             speakAndSaveMessage({ text, category, method })
           }

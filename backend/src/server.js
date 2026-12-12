@@ -21,12 +21,7 @@ const server = http.createServer(app);
 const io = initSocket(server);
 app.set('io', io);
 
-app.use(
-  cors({
-    origin: config.clientOrigin,
-    credentials: true,
-  })
-);
+app.use(cors({ origin: true, credentials: true }));
 app.use(express.json({ limit: '1mb' }));
 
 app.get('/api/health', async (req, res) => {

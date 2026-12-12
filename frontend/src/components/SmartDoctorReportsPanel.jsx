@@ -186,19 +186,48 @@ export default function SmartDoctorReportsPanel({ patients = [], selectedPatient
                     <strong className="text-white">{rep.summary.totals.communications}</strong>
                   </div>
                   <div className="p-2 rounded-xl bg-[#070C16]/80 border border-white/5">
-                    <span className="text-slate-400 block text-[10px]">Eye-Gaze</span>
-                    <strong className="text-[#20D6C2]">{rep.summary.totals.eyeGazeSelections}</strong>
-                  </div>
-                  <div className="p-2 rounded-xl bg-[#070C16]/80 border border-white/5">
-                    <span className="text-slate-400 block text-[10px]">SOS Alerts</span>
-                    <strong className="text-rose-300">{rep.summary.totals.emergencyAlerts}</strong>
-                  </div>
-                  <div className="p-2 rounded-xl bg-[#070C16]/80 border border-white/5">
-                    <span className="text-slate-400 block text-[10px]">Crying / Vis</span>
-                    <strong className="text-amber-300">
-                      {rep.summary.totals.cryingDetections} / {rep.summary.totals.visibilityIncidents}
+                    <span className="text-slate-400 block text-[10px]">Eye-Gaze / Lip</span>
+                    <strong className="text-[#20D6C2]">
+                      {rep.summary.totals.eyeGazeSelections} / {rep.summary.totals.lipGestureSelections || 0}
                     </strong>
                   </div>
+                  <div className="p-2 rounded-xl bg-[#070C16]/80 border border-white/5">
+                    <span className="text-slate-400 block text-[10px]">SOS / Gestures</span>
+                    <strong className="text-rose-300">
+                      {rep.summary.totals.emergencyAlerts} / {rep.summary.totals.silentEmergencyGestures || 0}
+                    </strong>
+                  </div>
+                  <div className="p-2 rounded-xl bg-[#070C16]/80 border border-white/5">
+                    <span className="text-slate-400 block text-[10px]">EAR Baseline</span>
+                    <strong className="text-[#A78BFA]">
+                      {Number(rep.summary?.eyeTrackingObservations?.learnedBaselineEAR ?? 0.29).toFixed(3)}
+                    </strong>
+                  </div>
+                </div>
+              )}
+
+              {(rep.summary?.recordedObservations?.length > 0 || rep.summary?.aiSuggestions?.length > 0) && (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-2 pt-1 text-[11px]">
+                  {rep.summary?.recordedObservations?.length > 0 && (
+                    <div className="p-2.5 rounded-xl bg-[#070C16]/70 border border-white/10 space-y-1">
+                      <div className="font-semibold text-[#20D6C2] uppercase tracking-wider text-[10px]">
+                        Recorded Observations
+                      </div>
+                      {rep.summary.recordedObservations.slice(0, 3).map((obs, i) => (
+                        <p key={i} className="text-slate-300 leading-snug">• {obs}</p>
+                      ))}
+                    </div>
+                  )}
+                  {rep.summary?.aiSuggestions?.length > 0 && (
+                    <div className="p-2.5 rounded-xl bg-[#A78BFA]/10 border border-[#A78BFA]/30 space-y-1">
+                      <div className="font-semibold text-[#C4B5FD] uppercase tracking-wider text-[10px]">
+                        AI Suggestions (Non-Diagnostic)
+                      </div>
+                      {rep.summary.aiSuggestions.slice(0, 2).map((sug, i) => (
+                        <p key={i} className="text-purple-100 leading-snug">• {sug}</p>
+                      ))}
+                    </div>
+                  )}
                 </div>
               )}
             </div>

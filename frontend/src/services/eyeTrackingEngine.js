@@ -89,30 +89,39 @@ export class EyeTrackingEngine {
     this.landmarker = null;
     this.loadingPromise = null;
     this.calibrationModel = null;
+    this.lastTimestampMs = -1;
     this.smoothedX = 0.5;
     this.smoothedY = 0.5;
     this.baselineEAR = 0.29;
+    this.validBaselineSamples = 0;
+    this.baselineMAR = 0.08;
     this.wasBlinking = false;
     this.gazeHistory = [];
 
     // Lip movement tracking window (rolling ~1.6s)
     this.lipSamples = [];
+    this.lipStreak = { command: null, count: 0 };
     this.lastLipCommandAt = -Infinity;
 
     // Crying multi-cue confirmation window (rolling 4.0s)
     this.cryingWindow = [];
     this.lastCryingEmitAt = -Infinity;
   }
+async initialize() {
+  if (this.landmarker) return this.landmarker;
+  if (this.loadingPromise) return this.loadingPromise;
 
-  async initialize() {
-    if (this.landmarker) return this.landmarker;
-    if (this.loadingPromise) return this.loadingPromise;
+  this.loadingPromise = (async () => {
+    try {
+      const base = import.meta.env.BASE_URL;
 
-    this.loadingPromise = (async () => {
-      const vision = await FilesetResolver.forVisionTasks('/mediapipe/wasm');
-      this.landmarker = await FaceLandmarker.createFromOptions(vision, {
+      const vision = await FilesetResolver.forVisionTasks(
+        `${base}mediapipe/wasm`
+      );
+
+      const options = {
         baseOptions: {
-          modelAssetPath: '/mediapipe/face_landmarker.task',
+          modelAssetPath: `${base}mediapipe/face_landmarker.task`,
           delegate: 'GPU',
         },
         runningMode: 'VIDEO',
@@ -121,28 +130,53 @@ export class EyeTrackingEngine {
         minFaceDetectionConfidence: 0.5,
         minFacePresenceConfidence: 0.5,
         minTrackingConfidence: 0.5,
-      }).catch(async () => {
-        return FaceLandmarker.createFromOptions(vision, {
-          baseOptions: {
-            modelAssetPath: '/mediapipe/face_landmarker.task',
-            delegate: 'CPU',
-          },
-          runningMode: 'VIDEO',
-          numFaces: 1,
-          outputFaceBlendshapes: true,
-          minFaceDetectionConfidence: 0.5,
-          minFacePresenceConfidence: 0.5,
-          minTrackingConfidence: 0.5,
-        });
-      });
-      return this.landmarker;
-    })();
+      };
 
-    return this.loadingPromise;
-  }
+      try {
+        this.landmarker = await FaceLandmarker.createFromOptions(
+          vision,
+          options
+        );
+      } catch (gpuError) {
+        console.warn('GPU initialization failed. Trying CPU.', gpuError);
+
+        this.landmarker = await FaceLandmarker.createFromOptions(
+          vision,
+          {
+            ...options,
+            baseOptions: {
+              ...options.baseOptions,
+              delegate: 'CPU',
+            },
+          }
+        );
+      }
+
+      console.log('MediaPipe FaceLandmarker initialized successfully.');
+      return this.landmarker;
+    } catch (error) {
+      this.loadingPromise = null;
+      console.error('MediaPipe initialization failed:', error);
+      throw error;
+    }
+  })();
+
+  return this.loadingPromise;
+}
 
   setCalibrationModel(model) {
     this.calibrationModel = model;
+  }
+
+  setBaselineEAR(ear, samples = 0) {
+    const num = Number(ear);
+    if (Number.isFinite(num) && num >= 0.21 && num <= 0.39) {
+      this.baselineEAR = num;
+    }
+    const s = Number(samples);
+    if (Number.isFinite(s) && s >= 0) {
+      this.validBaselineSamples = Math.floor(s);
+    }
   }
 
   resetCalibration() {
@@ -177,14 +211,30 @@ export class EyeTrackingEngine {
     });
     this.lipSamples = this.lipSamples.filter((s) => nowMs - s.t <= 1600);
 
-    const isMoving = mar > 0.14 || jawOpen > 0.18 || mouthPucker > 0.35 || mouthSmile > 0.38;
+    const netMar = Math.max(0, mar - this.baselineMAR);
+    const isMoving =
+      netMar > 0.06 || mar > 0.14 || jawOpen > 0.18 || mouthPucker > 0.35 || mouthSmile > 0.38;
+
+    if (!isMoving && mar >= 0.02 && mar <= 0.16 && jawOpen < 0.10) {
+      this.baselineMAR = clamp(this.baselineMAR * 0.96 + mar * 0.04, 0.03, 0.14);
+    }
 
     if (this.lipSamples.length < 10) {
-      return { isMoving, status: 'idle', command: null, confidence: 0, mar: Number(mar.toFixed(2)) };
+      return {
+        isMoving,
+        status: 'idle',
+        command: null,
+        confidence: 0,
+        mar: Number(mar.toFixed(2)),
+        feedback: '',
+      };
     }
 
     const recent = this.lipSamples.filter((s) => nowMs - s.t <= 850);
     const avgMar = recent.reduce((a, s) => a + s.mar, 0) / Math.max(1, recent.length);
+    const avgNetMar =
+      recent.reduce((a, s) => a + Math.max(0, s.mar - this.baselineMAR), 0) /
+      Math.max(1, recent.length);
     const avgJaw = recent.reduce((a, s) => a + s.jawOpen, 0) / Math.max(1, recent.length);
     const avgPucker = recent.reduce((a, s) => a + s.mouthPucker, 0) / Math.max(1, recent.length);
     const avgSmile = recent.reduce((a, s) => a + s.mouthSmile, 0) / Math.max(1, recent.length);
@@ -192,11 +242,11 @@ export class EyeTrackingEngine {
     let command = null;
     let confidence = 0;
 
-    // Distinct predefined lip gestures (never guess ambiguous speech)
-    if (avgJaw > 0.48 || avgMar > 0.42) {
+    // Distinct predefined lip gestures relative to resting baselineMAR (never guess speech)
+    if (avgJaw > 0.48 || avgNetMar > 0.34) {
       command = 'HELP';
-      confidence = Math.min(0.95, 0.55 + Math.max(avgJaw, avgMar) * 0.55);
-    } else if (avgPucker > 0.52 && avgMar >= 0.10 && avgMar <= 0.36) {
+      confidence = Math.min(0.95, 0.55 + Math.max(avgJaw, avgNetMar) * 0.55);
+    } else if (avgPucker > 0.52 && avgMar >= 0.09 && avgMar <= 0.36) {
       command = 'WATER';
       confidence = Math.min(0.92, 0.48 + avgPucker * 0.55);
     } else if (avgSmile > 0.50 && avgJaw < 0.25) {
@@ -205,9 +255,9 @@ export class EyeTrackingEngine {
     } else {
       // Check repeated rapid mouth open/close cycles for PAIN
       let transitions = 0;
-      let prevOpen = this.lipSamples[0].mar > 0.22;
+      let prevOpen = this.lipSamples[0].mar - this.baselineMAR > 0.14;
       for (const s of this.lipSamples) {
-        const curOpen = s.mar > 0.22;
+        const curOpen = s.mar - this.baselineMAR > 0.14;
         if (curOpen !== prevOpen) {
           transitions += 1;
           prevOpen = curOpen;
@@ -219,15 +269,27 @@ export class EyeTrackingEngine {
       }
     }
 
+    if (command && confidence >= 0.70) {
+      if (this.lipStreak.command === command) {
+        this.lipStreak.count += 1;
+      } else {
+        this.lipStreak = { command, count: 1 };
+      }
+    } else {
+      this.lipStreak = { command: null, count: 0 };
+    }
+
     const canTrigger = nowMs - this.lastLipCommandAt > 4500;
-    if (command && confidence >= 0.68 && canTrigger) {
+    if (command && confidence >= 0.70 && this.lipStreak.count >= 7 && canTrigger) {
       this.lastLipCommandAt = nowMs;
+      this.lipStreak = { command: null, count: 0 };
       return {
         isMoving,
         status: 'recognized',
         command,
         confidence: Number(confidence.toFixed(2)),
         mar: Number(mar.toFixed(2)),
+        feedback: `Gesture matched ${command}. Please confirm or cancel.`,
       };
     }
 
@@ -237,6 +299,11 @@ export class EyeTrackingEngine {
       command: null,
       confidence: Number(confidence.toFixed(2)),
       mar: Number(mar.toFixed(2)),
+      feedback: isMoving
+        ? this.lipStreak.count > 0
+          ? `Hold ${this.lipStreak.command} gesture steady...`
+          : 'Mouth movement unclear — hold WATER, HELP, YES, or PAIN clearly, or use Eye Gaze.'
+        : '',
     };
   }
 
@@ -308,7 +375,17 @@ export class EyeTrackingEngine {
       return null;
     }
 
-    const result = this.landmarker.detectForVideo(videoEl, timestampMs);
+    const rawTs = Number.isFinite(timestampMs) ? Math.round(timestampMs) : Math.round(performance.now());
+    const safeTs = Math.max(rawTs, this.lastTimestampMs + 1);
+    this.lastTimestampMs = safeTs;
+
+    let result;
+    try {
+      result = this.landmarker.detectForVideo(videoEl, safeTs);
+    } catch (err) {
+      console.warn('MediaPipe frame detection warning:', err?.message || err);
+      return null;
+    }
     const landmarks = result?.faceLandmarks?.[0];
     if (!landmarks || landmarks.length < 468) {
       return {
@@ -350,9 +427,19 @@ export class EyeTrackingEngine {
 
     const avgEAR = (leftEAR + rightEAR) / 2;
     const avgBlendBlink = ((blendMap.eyeBlinkLeft || 0) + (blendMap.eyeBlinkRight || 0)) / 2;
+    const hasIris = landmarks.length >= 478;
 
-    if (avgBlendBlink < 0.22 && avgEAR > 0.19 && avgEAR < 0.48) {
-      this.baselineEAR = this.baselineEAR * 0.96 + avgEAR * 0.04;
+    // Learn individual resting EAR baseline using valid, unobstructed, open-eye symmetric samples only
+    if (
+      !outsideFrame &&
+      hasIris &&
+      avgBlendBlink < 0.18 &&
+      avgEAR >= 0.18 &&
+      avgEAR <= 0.45 &&
+      Math.abs(leftEAR - rightEAR) <= 0.10
+    ) {
+      this.baselineEAR = clamp(this.baselineEAR * 0.98 + avgEAR * 0.02, 0.22, 0.38);
+      this.validBaselineSamples += 1;
     }
 
     const enterBlinkThresholdEAR = Math.max(0.195, this.baselineEAR * 0.72);
@@ -368,7 +455,6 @@ export class EyeTrackingEngine {
     const isClosingOrBlinking =
       isBlinking || avgEAR < this.baselineEAR * 0.82 || avgBlendBlink > 0.32;
 
-    const hasIris = landmarks.length >= 478;
     let rawX = 0.5;
     let rawY = 0.5;
 
@@ -445,11 +531,11 @@ export class EyeTrackingEngine {
 
     // Optional experimental Lip Movement & Crying cues
     const lipAnalysis = options.lipEnabled
-      ? this.analyzeLips(landmarks, blendMap, aspect, timestampMs)
+      ? this.analyzeLips(landmarks, blendMap, aspect, safeTs)
       : null;
 
     const cryingAnalysis = options.cryingEnabled
-      ? this.analyzeCryingCues(landmarks, blendMap, avgEAR, isBlinking, timestampMs)
+      ? this.analyzeCryingCues(landmarks, blendMap, avgEAR, isBlinking, safeTs)
       : null;
 
     return {
@@ -461,6 +547,7 @@ export class EyeTrackingEngine {
       leftEAR: Number(leftEAR.toFixed(3)),
       rightEAR: Number(rightEAR.toFixed(3)),
       baselineEAR: Number(this.baselineEAR.toFixed(3)),
+      validBaselineSamples: this.validBaselineSamples,
       blinkScore: Number(avgBlendBlink.toFixed(2)),
       isBlinking,
       rawX,
